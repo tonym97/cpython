@@ -45,8 +45,11 @@ MIN_SAMPLE_RATE_FOR_SCALING = 100
 # Finished banner display
 FINISHED_BANNER_EXTRA_LINES = 3  # Blank line + banner + blank line
 
-# Opcode panel display
+# Panel display
 OPCODE_PANEL_HEIGHT = 12  # Height reserved for opcode statistics panel
+PLUGIN_PANEL_HEIGHT = 12  # Plugin area (title + plugin lines) when the terminal has room
+PLUGIN_PANEL_MIN_HEIGHT = 3  # Title plus two plugin lines on the shortest terminals
+MIN_STATS_LINES_WITH_PLUGINS = 3  # CPU table rows kept when the plugin area is shown
 
 # Color pair IDs
 COLOR_PAIR_SAMPLES = 1

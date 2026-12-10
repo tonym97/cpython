@@ -122,6 +122,12 @@ class CProfileTest(ProfileTest):
         # gh-157639: Enabling the profiler from an external timer should not crash
         import _lsprof
 
+        # The profiler is left enabled in a reference cycle with its timer.
+        # Collect it here, once the tool id is freed, so that it cannot be
+        # destroyed while a later test has a sys.setprofile() hook installed
+        # (gh-159117).
+        self.addCleanup(support.gc_collect)
+
         # the timer re-arms monitoring from inside disable(), so the tool
         # id stays claimed once the profiler is torn down
         self.addCleanup(sys.monitoring.free_tool_id, sys.monitoring.PROFILER_ID)

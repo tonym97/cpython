@@ -6,6 +6,7 @@ import time
 import _remote_debugging
 
 from .collector import Collector
+from .plugins.chunks import PluginChunkWriter
 
 # Compression type constants (must match binary_io.h)
 COMPRESSION_NONE = 0
@@ -92,6 +93,15 @@ class BinaryCollector(Collector):
             mode=-1 if mode is None else mode,
             capture_features=encode_capture_config(capture_config),
         )
+        self._plugin_chunk_writer = None
+
+    accepts_plugin_events = True
+
+    def collect_plugin_event(self, plugin_id, event_type, payload):
+        # The sidecar exists only for captures that had plugin events.
+        if self._plugin_chunk_writer is None:
+            self._plugin_chunk_writer = PluginChunkWriter(self.filename)
+        self._plugin_chunk_writer.write_record(plugin_id, event_type, payload)
 
     def collect(self, stack_frames, timestamp_us=None):
         """Collect profiling data from stack frames.
@@ -136,6 +146,8 @@ class BinaryCollector(Collector):
             filename: Ignored (binary files are written incrementally)
         """
         self._writer.finalize()
+        if self._plugin_chunk_writer is not None:
+            self._plugin_chunk_writer.close()
         return True
 
     @property
@@ -156,4 +168,8 @@ class BinaryCollector(Collector):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Finalize if the writer can still produce a valid file."""
-        return self._writer.__exit__(exc_type, exc_val, exc_tb)
+        try:
+            return self._writer.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            if self._plugin_chunk_writer is not None:
+                self._plugin_chunk_writer.close()
