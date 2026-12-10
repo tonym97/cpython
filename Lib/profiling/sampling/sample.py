@@ -9,6 +9,8 @@ from collections import deque
 lazy from _colorize import get_colors
 
 from .binary_collector import BinaryCollector
+from .plugins.helper_process import HelperProcess
+from .plugins.records import PluginRecordBuffer
 
 
 @contextlib.contextmanager
@@ -76,7 +78,7 @@ def _resolve_python_pid(pid):
 
 
 class SampleProfiler:
-    def __init__(self, pid, sample_interval_usec, all_threads, *, mode=PROFILING_MODE_WALL, native=False, gc=True, opcodes=False, skip_non_matching_threads=True, collect_stats=False, blocking=False):
+    def __init__(self, pid, sample_interval_usec, all_threads, *, mode=PROFILING_MODE_WALL, native=False, gc=True, opcodes=False, skip_non_matching_threads=True, collect_stats=False, blocking=False, plugins=None):
         self.pid = _resolve_python_pid(pid)
         self.sample_interval_usec = sample_interval_usec
         self.all_threads = all_threads
@@ -91,6 +93,15 @@ class SampleProfiler:
         self.sample_intervals = deque(maxlen=100)
         self.total_samples = 0
         self.realtime_stats = False
+        # Plugins (SamplingPlugin instances): one helper process
+        # each. Their config gains target_pid now that the target is known.
+        self.plugin_helpers = []
+        # Receives plugin events when the collector does not accept them
+        # (every non-live, non-binary format); summarised as text afterwards.
+        self.plugin_buffer = None
+        for plugin in plugins or ():
+            plugin.config.setdefault("target_pid", self.pid)
+            self.plugin_helpers.append(HelperProcess.for_plugin(plugin))
 
     def _new_unwinder(self, native, gc, opcodes, skip_non_matching_threads):
         kwargs = {}
@@ -147,6 +158,12 @@ class SampleProfiler:
             pending_timestamps = []
             collector.collect(prev_stack, timestamps_us=ts)
 
+        if self.plugin_helpers and not getattr(collector, "accepts_plugin_events", False):
+            self.plugin_buffer = PluginRecordBuffer()
+            collector.plugin_records = self.plugin_buffer
+        for helper in self.plugin_helpers:
+            helper.start()
+
         try:
             while duration_sec is None or running_time_sec < duration_sec:
                 # Check if live collector wants to stop
@@ -172,8 +189,16 @@ class SampleProfiler:
                             pending_timestamps.append(current_time_us)
                             if pending_count >= MAX_PENDING_SAMPLES:
                                 flush_pending()
+                        elif getattr(collector, "accepts_sample_timestamp", False) is True:
+                            # Live collectors stamp the sample with the time the
+                            # unwind started so plugin attribution is not
+                            # skewed by unwind latency.
+                            collector.collect(stack_frames, timestamp_us=current_time_us)
                         else:
                             collector.collect(stack_frames)
+
+                        if self.plugin_helpers:
+                            self._poll_plugin_records(collector)
                     except ProcessLookupError as e:
                         running_time_sec = current_time - start_time
                         break
@@ -215,6 +240,13 @@ class SampleProfiler:
             print("Interrupted by user.")
         finally:
             flush_pending()
+            if self.plugin_helpers:
+                # Stop helpers first: stop() waits for the helper's final
+                # reports and for the reader thread, so the drain that follows
+                # sees everything the helper emitted on shutdown.
+                for helper in self.plugin_helpers:
+                    helper.stop()
+                self._poll_plugin_records(collector)
 
         # Clear real-time stats line if it was being displayed
         if self.realtime_stats and len(self.sample_intervals) > 0:
@@ -250,6 +282,15 @@ class SampleProfiler:
                 f"from the expected total of {expected_samples} "
                 f"({fmt((expected_samples - num_samples) / expected_samples * 100, 2)}%)"
             )
+
+    def _poll_plugin_records(self, collector):
+        sink = self.plugin_buffer if self.plugin_buffer is not None else collector
+        for helper in self.plugin_helpers:
+            for event in helper.poll():
+                event_type = event.get("event_type")
+                if event_type:
+                    sink.collect_plugin_event(
+                        event.get("plugin", helper.plugin_id), event_type, event.get("payload", {}))
 
     def _print_realtime_stats(self):
         """Print real-time sampling statistics."""
@@ -481,6 +522,7 @@ def sample(
     gc=True,
     opcodes=False,
     blocking=False,
+    plugins=None,
 ):
     """Sample a process using the provided collector.
 
@@ -524,6 +566,7 @@ def sample(
         skip_non_matching_threads=skip_non_matching_threads,
         collect_stats=realtime_stats,
         blocking=blocking,
+        plugins=plugins,
     )
     profiler.realtime_stats = realtime_stats
 
@@ -577,6 +620,7 @@ def sample_live(
     gc=True,
     opcodes=False,
     blocking=False,
+    plugins=None,
 ):
     """Sample a process in live/interactive mode with curses TUI.
 
@@ -624,6 +668,7 @@ def sample_live(
         skip_non_matching_threads=skip_non_matching_threads,
         collect_stats=realtime_stats,
         blocking=blocking,
+        plugins=plugins,
     )
     profiler.realtime_stats = realtime_stats
 

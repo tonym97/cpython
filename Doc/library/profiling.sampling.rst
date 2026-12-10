@@ -1513,6 +1513,108 @@ incompatible with: :option:`--native`, :option:`--no-gc`, :option:`--all-threads
 :option:`--mode`\ ``=cpu`` or :option:`--mode`\ ``=gil``.
 
 
+.. _sampling-profiler-plugins:
+
+Profiler plugins
+================
+
+A plugin adds an external data source to a profile, for example hardware
+counters or accelerator activity, so that it appears next to the Python
+stacks: as a panel in live mode (:option:`--live`), as tracks in the Gecko
+format (:option:`--gecko`), as events stored with the binary format
+(:option:`--binary`), or as a text summary after the other formats. The profiler ships no plugins; they are installed as separate
+packages.
+
+Enable a plugin with :option:`--plugin` on the ``run`` or ``attach``
+command. The option may be repeated::
+
+   python -m profiling.sampling run --plugin my_plugin --live script.py
+   python -m profiling.sampling attach --plugin my_package.my_module 12345
+
+The argument is either an id that an installed package registers in the
+``profiling.sampling.plugins`` entry point group, or the dotted path of an
+importable module. A plugin can add options of its own to ``run`` and
+``attach``; ``--plugin <id> --help`` lists them.
+
+.. warning::
+
+   Enabling a plugin imports and runs its code with the privileges of the
+   profiler. Only use plugins from sources you trust.
+
+In live mode, :kbd:`g` shows or hides the plugin panel, :kbd:`n` switches
+between plugins and :kbd:`m` cycles the panels of the current plugin. A
+plugin's own keys are listed on the help screen.
+
+With the binary format, plugin events are written next to the profile in
+``<file>.pluginchunks`` and read back by the ``replay`` command.
+
+
+Writing a plugin
+----------------
+
+A plugin is a module with a subclass of
+:class:`!profiling.sampling.plugins.SamplingPlugin` named ``PLUGIN``. The
+profiler starts one helper process per plugin while it samples; the helper
+reports events, and the plugin turns the events into output. Every method
+has a default, so a plugin implements only what it provides::
+
+   import time
+
+   from profiling.sampling.plugins import SamplingPlugin
+
+   class CounterPlugin(SamplingPlugin):
+       plugin_id = "counters"
+
+       def run_helper(self, emit):
+           pid = self.config["target_pid"]
+           while True:
+               emit("counters", read_counters(pid))
+               time.sleep(0.25)
+
+       def summarize(self, records):
+           return [f"{len(records)} counter readings"]
+
+   PLUGIN = CounterPlugin
+
+The methods a plugin can provide:
+
+``default_config()``, ``register_cli_options(parser)``, ``extract_cli_config(args)``
+   Class methods that give the plugin's default configuration, add its
+   command-line options and read them back. The result is available as
+   ``self.config``, to which the profiler adds ``target_pid``.
+
+``run_helper(emit)``
+   The body of the helper process. Call ``emit(event_type, payload)`` for
+   each event, with a JSON-serializable payload.
+
+``helper_command()``
+   Return the argument list of a separate helper program to run instead of
+   ``run_helper``. The program writes one JSON object per line on standard
+   output: ``{"v": 1, "plugin": id, "event_type": name, "payload": {...}}``.
+
+``target_environment()``
+   Environment variables to set on a target started by ``run``.
+
+``create_panel()``
+   Return a :class:`!PluginPanel` for live mode.
+
+``summarize(records)``
+   Return text lines for the formats without a panel.
+
+``gecko_contribution(records, clock)``
+   Return a :class:`!GeckoContribution` with tracks, markers and graphs for
+   the Gecko format.
+
+A package makes its plugin available by id with an entry point:
+
+.. code-block:: toml
+
+   [project.entry-points."profiling.sampling.plugins"]
+   counters = "my_package.my_module:PLUGIN"
+
+.. versionadded:: next
+
+
 Command-line interface
 ======================
 
@@ -1716,6 +1818,16 @@ These options apply only to pstats format output.
 .. option:: --no-summary
 
    Omit the Legend and Summary of Interesting Functions sections from output.
+
+
+Plugin options
+--------------
+
+.. option:: --plugin <id>
+
+   Enable a :ref:`plugin <sampling-profiler-plugins>`, named by its id or by
+   the dotted path of its module. May be given more than once. Available on
+   ``run`` and ``attach``.
 
 
 Run command options

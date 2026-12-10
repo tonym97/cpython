@@ -23,6 +23,16 @@ from .gecko_collector import GeckoCollector
 from .jsonl_collector import JsonlCollector
 from .binary_collector import BinaryCollector
 from .binary_reader import BinaryReader
+from .plugins.registry import (
+    get_plugin_class,
+    is_known_plugin,
+    list_plugin_ids,
+    make_plugin,
+    plugin_load_error,
+)
+from .plugins.records import PluginRecordBuffer
+from .plugins.summary import summary_lines
+from .plugins.replay import replay_sidecar_to_sink
 from .constants import (
     MICROSECONDS_PER_SECOND,
     PROFILING_MODE_ALL,
@@ -169,6 +179,13 @@ def _build_child_profiler_args(args):
     if mode != "wall":
         child_args.extend(["--mode", mode])
 
+    # Plugins, with the options the user gave them, so a child
+    # profiler runs each plugin the way the parent does.
+    child_plugins = getattr(args, "plugins", None) or []
+    for plugin_id in child_plugins:
+        child_args.extend(["--plugin", plugin_id])
+        child_args.extend(_plugin_option_tokens(plugin_id, args))
+
     # Format options (skip pstats as it's the default)
     if args.format == "diff_flamegraph":
         child_args.extend(["--diff-flamegraph", args.diff_baseline])
@@ -270,8 +287,13 @@ def _wait_for_ready_signal(sync_sock, process, timeout):
         sel.close()
 
 
-def _run_with_sync(original_cmd, suppress_output=False):
-    """Run a command with socket-based synchronization and return the process."""
+def _run_with_sync(original_cmd, suppress_output=False, env=None):
+    """Run a command with socket-based synchronization and return the process.
+
+    ``env`` holds extra environment variables for the child (merged over the
+    current environment); plugins use it to switch on target-side
+    tracing.
+    """
     # Create a TCP socket for synchronization with better socket options
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sync_sock:
         # Set SO_REUSEADDR to avoid "Address already in use" errors
@@ -300,6 +322,8 @@ def _run_with_sync(original_cmd, suppress_output=False):
         # When suppress_output=False (normal mode), let stderr inherit so
         # script errors print to the terminal.
         popen_kwargs = {}
+        if env:
+            popen_kwargs["env"] = {**os.environ, **env}
         if suppress_output:
             popen_kwargs["stdin"] = subprocess.DEVNULL
             popen_kwargs["stdout"] = subprocess.DEVNULL
@@ -437,8 +461,71 @@ def _add_sampling_options(parser):
         "Uses thread_suspend on macOS and ptrace on Linux. Adds overhead but ensures memory "
         "reads are from a frozen state.",
     )
+    sampling_group.add_argument(
+        "--plugin",
+        dest="plugins",
+        action="append",
+        default=[],
+        help="Enable a plugin: an installed plugin's id or an importable "
+             "dotted module path (repeatable)",
+    )
+    _add_plugin_cli_options(parser)
 
 
+def _plugins_named_on_command_line(argv=None):
+    """Plugin ids given with --plugin, read before parsing so their options can be registered."""
+    argv = sys.argv[1:] if argv is None else argv
+    found = []
+    for i, token in enumerate(argv):
+        if token == "--plugin" and i + 1 < len(argv):
+            found.append(argv[i + 1])
+        elif token.startswith("--plugin="):
+            found.append(token.partition("=")[2])
+    return list(dict.fromkeys(found))
+
+
+def _plugin_option_tokens(plugin_id, args):
+    """The command line tokens that reproduce ``args``' values of a plugin's options.
+
+    The plugin's ``register_cli_options`` is replayed into a scratch parser to
+    learn its options; every option whose value in ``args`` differs from the
+    option's default is emitted as ``--flag`` (store_true/false) or
+    ``--flag value``.
+    """
+    plugin_class = get_plugin_class(plugin_id)
+    if plugin_class is None:
+        return []
+    scratch = argparse.ArgumentParser(add_help=False)
+    plugin_class.register_cli_options(scratch)
+    tokens = []
+    for action in scratch._actions:
+        if not action.option_strings:
+            continue
+        value = getattr(args, action.dest, argparse.SUPPRESS)
+        if value is argparse.SUPPRESS or value is None or value == action.default:
+            continue
+        flag = action.option_strings[-1]
+        if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
+            tokens.append(flag)
+        elif isinstance(action, argparse._AppendAction):
+            for item in value:
+                tokens.extend([flag, str(item)])
+        elif action.nargs in (None, 1, "?"):
+            tokens.extend([flag, str(value)])
+        else:
+            tokens.append(flag)
+            tokens.extend(str(item) for item in value)
+    return tokens
+
+
+def _add_plugin_cli_options(parser):
+    """Let each plugin named on the command line add its own options."""
+    for plugin_id in _plugins_named_on_command_line():
+        plugin_class = get_plugin_class(plugin_id)
+        if plugin_class is None:
+            continue  # reported by _validate_args
+        group = parser.add_argument_group(f"Plugin options ({plugin_id})")
+        plugin_class.register_cli_options(group)
 def _add_mode_options(parser):
     """Add mode options to a parser."""
     mode_group = parser.add_argument_group("Mode options")
@@ -802,6 +889,7 @@ def _replay_with_reader(args, reader):
             )
 
     count = reader.replay_samples(collector, progress_callback)
+    replayed_collector = collector
     if hasattr(collector, "set_replay_stats"):
         collector.set_replay_stats(info)
     if hasattr(collector, "set_mode"):
@@ -838,6 +926,7 @@ def _replay_with_reader(args, reader):
             _open_in_browser(filename)
 
     print(f"Replayed {count} samples")
+    _print_sidecar_summary(args.input_file, replayed_collector)
 
 
 def _handle_output(collector, args, pid, mode):
@@ -899,6 +988,18 @@ def _validate_args(args, parser):
 
     if command == "replay":
         return
+
+    # Deduplicate plugins while preserving order, and reject unknown ones early
+    if getattr(args, "plugins", None):
+        args.plugins = list(dict.fromkeys(args.plugins))
+        for plugin_id in args.plugins:
+            if not is_known_plugin(plugin_id):
+                known = ", ".join(list_plugin_ids()) or "none"
+                cause = plugin_load_error(plugin_id)
+                detail = (f"it failed to load: {cause}" if cause
+                          else "or give an importable dotted module path")
+                parser.error(
+                    f"Unknown plugin {plugin_id!r} (known plugins: {known}; {detail})")
 
     # Check if live mode is available
     if hasattr(args, 'live') and args.live and LiveStatsCollector is None:
@@ -1209,6 +1310,7 @@ def _handle_attach(args):
         diff_baseline=args.diff_baseline,
         capture_config=_capture_config_from_args(args),
     )
+    plugins = _build_plugins(args)
 
     with _get_child_monitor_context(args, args.pid):
         collector = sample(
@@ -1223,8 +1325,10 @@ def _handle_attach(args):
             gc=args.gc,
             opcodes=args.opcodes,
             blocking=args.blocking,
+            plugins=plugins,
         )
         _handle_output(collector, args, args.pid, mode)
+        _print_plugin_summary(collector)
 
 
 def _handle_dump(args):
@@ -1289,7 +1393,7 @@ def _handle_run(args):
 
     # Run with synchronization
     try:
-        process = _run_with_sync(cmd, suppress_output=False)
+        process = _run_with_sync(cmd, suppress_output=False, **_plugin_popen_overrides(args))
     except RuntimeError as e:
         sys.exit(f"Error: {e}")
 
@@ -1315,6 +1419,7 @@ def _handle_run(args):
         diff_baseline=args.diff_baseline,
         capture_config=_capture_config_from_args(args),
     )
+    plugins = _build_plugins(args)
 
     with _get_child_monitor_context(args, process.pid):
         try:
@@ -1330,8 +1435,10 @@ def _handle_run(args):
                 gc=args.gc,
                 opcodes=args.opcodes,
                 blocking=args.blocking,
+                plugins=plugins,
             )
             _handle_output(collector, args, process.pid, mode)
+            _print_plugin_summary(collector)
         finally:
             # Terminate the main subprocess - child profilers finish when their
             # target processes exit
@@ -1352,6 +1459,7 @@ def _handle_live_attach(args, pid):
     skip_idle = _skip_idle_for_mode(mode)
 
     # Create live collector with default settings
+    plugins = _build_plugins(args)
     collector = LiveStatsCollector(
         args.sample_interval_usec,
         skip_idle=skip_idle,
@@ -1361,6 +1469,7 @@ def _handle_live_attach(args, pid):
         mode=mode,
         opcodes=args.opcodes,
         async_aware=args.async_mode if args.async_aware else None,
+        plugins=plugins,
     )
 
     # Sample in live mode
@@ -1376,6 +1485,7 @@ def _handle_live_attach(args, pid):
         gc=args.gc,
         opcodes=args.opcodes,
         blocking=args.blocking,
+        plugins=plugins,
     )
 
 
@@ -1389,7 +1499,7 @@ def _handle_live_run(args):
 
     # Run with synchronization, suppressing output for live mode
     try:
-        process = _run_with_sync(cmd, suppress_output=True)
+        process = _run_with_sync(cmd, suppress_output=True, **_plugin_popen_overrides(args))
     except RuntimeError as e:
         sys.exit(f"Error: {e}")
 
@@ -1399,6 +1509,7 @@ def _handle_live_run(args):
     skip_idle = _skip_idle_for_mode(mode)
 
     # Create live collector with default settings
+    plugins = _build_plugins(args)
     collector = LiveStatsCollector(
         args.sample_interval_usec,
         skip_idle=skip_idle,
@@ -1408,6 +1519,7 @@ def _handle_live_run(args):
         mode=mode,
         opcodes=args.opcodes,
         async_aware=args.async_mode if args.async_aware else None,
+        plugins=plugins,
     )
 
     # Profile the subprocess in live mode
@@ -1424,6 +1536,7 @@ def _handle_live_run(args):
             gc=args.gc,
             opcodes=args.opcodes,
             blocking=args.blocking,
+            plugins=plugins,
         )
     finally:
         # Clean up the subprocess and get any error output
@@ -1461,6 +1574,55 @@ def _handle_replay(args):
             _replay_with_reader(args, reader)
     except (OSError, ValueError) as exc:
         sys.exit(f"Error: {exc}")
+
+
+def _build_plugins(args):
+    """Instantiate the plugins named with --plugin, with their options applied.
+
+    The same instances feed the live collector (panels) and the sampler
+    (helper processes), so both see one configuration.
+    """
+    plugins = []
+    for plugin_id in getattr(args, "plugins", None) or ():
+        plugin_class = get_plugin_class(plugin_id)
+        if plugin_class is not None:
+            plugins.append(make_plugin(plugin_id, plugin_class.extract_cli_config(args)))
+    return plugins or None
+
+
+def _print_plugin_lines(buffer):
+    lines = summary_lines(buffer)
+    if lines:
+        print()
+        print("\n".join(lines))
+
+
+def _print_plugin_summary(collector):
+    """Print buffered plugin events for collectors without a live panel or sidecar."""
+    _print_plugin_lines(collector.plugin_records)
+
+
+def _print_sidecar_summary(binary_filename, collector):
+    """After replaying into a collector that ignores plugin events, summarise the sidecar."""
+    if getattr(collector, "accepts_plugin_events", False):
+        return
+    buffer = PluginRecordBuffer()
+    replay_sidecar_to_sink(binary_filename, buffer)
+    _print_plugin_lines(buffer)
+
+
+def _plugin_target_environment(args):
+    """Environment variables plugins want on a target started by ``run``."""
+    env = {}
+    for plugin in _build_plugins(args) or []:
+        env.update(plugin.target_environment())
+    return env
+
+
+def _plugin_popen_overrides(args):
+    """Keyword overrides for ``_run_with_sync``; empty when no plugin needs any."""
+    env = _plugin_target_environment(args)
+    return {"env": env} if env else {}
 
 
 if __name__ == "__main__":
